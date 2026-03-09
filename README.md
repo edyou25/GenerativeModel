@@ -1,1 +1,4 @@
 # GenerativeModel
+
+## ddpm
+## flowmatch
