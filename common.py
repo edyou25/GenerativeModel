@@ -68,21 +68,32 @@ def build_dataset(
     return TrajectoryDataset(train=all_data[:split], test=all_data[split:])
 
 
-def trajectory_steps(trajs: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def trajectory_steps(trajs: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
     Convert [N, H, 2] trajectories to one-step samples.
 
     Returns:
       curr_pos: [N*(H-1), 2]
+      prev_delta: [N*(H-1), 2]
       step_norm: [N*(H-1), 1]
-      next_pos: [N*(H-1), 2]
+      next_delta: [N*(H-1), 2]
     """
     n, h, _ = trajs.shape
-    curr = trajs[:, :-1, :].reshape(-1, 2)
-    nxt = trajs[:, 1:, :].reshape(-1, 2)
+    curr = trajs[:, :-1, :]
+    nxt = trajs[:, 1:, :]
+    next_delta = nxt - curr
+
+    prev_delta = np.zeros_like(next_delta)
+    prev_delta[:, 1:, :] = next_delta[:, :-1, :]
+
     step = np.tile(np.arange(h - 1, dtype=np.float64), n)
     step = (step / max(h - 2, 1)).reshape(-1, 1)
-    return curr, step, nxt
+    return (
+        curr.reshape(-1, 2),
+        prev_delta.reshape(-1, 2),
+        step,
+        next_delta.reshape(-1, 2),
+    )
 
 
 def ade(pred: np.ndarray, gt: np.ndarray) -> float:

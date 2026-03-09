@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import argparse
 import time
+import warnings
 from pathlib import Path
 
-import numpy as np
-
-from common import build_dataset, evaluate
 from ddpm.min_ddpm import DDPMConfig, train_ddpm
 from flowmatch.min_flowmatch import FlowMatchConfig, train_flowmatch
+import numpy as np
+from common import build_dataset, evaluate
 
 
 def format_row(cells: list[str], widths: list[int]) -> str:
@@ -30,26 +30,55 @@ def maybe_plot(
     fm_pred: np.ndarray,
 ) -> None:
     import matplotlib.pyplot as plt
+    print(f"Plotting trajectories to {gt.ndim }...")
+    if gt.ndim == 2:
+        plt.figure(figsize=(6, 5))
+        plt.plot(gt[:, 0], gt[:, 1], "-o", markersize=3, label="Ground Truth")
+        plt.plot(ddpm_pred[:, 0], ddpm_pred[:, 1], "-o", markersize=3, label="DDPM")
+        plt.plot(fm_pred[:, 0], fm_pred[:, 1], "-o", markersize=3, label="FlowMatch")
+        plt.legend()
+        plt.title("Trajectory Prediction (1 test sample)")
+        plt.xlabel("x")
+        plt.ylabel("y")
+        plt.tight_layout()
+        plt.savefig(out_path, dpi=150)
+        plt.close()
+        return
 
-    plt.figure(figsize=(6, 5))
-    plt.plot(gt[:, 0], gt[:, 1], "-o", markersize=3, label="Ground Truth")
-    plt.plot(ddpm_pred[:, 0], ddpm_pred[:, 1], "-o", markersize=3, label="DDPM")
-    plt.plot(fm_pred[:, 0], fm_pred[:, 1], "-o", markersize=3, label="FlowMatch")
-    plt.legend()
-    plt.title("Trajectory Prediction (1 test sample)")
-    plt.xlabel("x")
-    plt.ylabel("y")
+    fig, axes = plt.subplots(1, 3, figsize=(15, 4.8), sharex=True, sharey=True)
+    groups = [
+        ("Ground Truth (all test)", gt, "tab:blue"),
+        ("DDPM Prediction (all test)", ddpm_pred, "tab:orange"),
+        ("FlowMatch Prediction (all test)", fm_pred, "tab:green"),
+    ]
+    for ax, (title, trajs, color) in zip(axes, groups):
+        for i in range(trajs.shape[0]):
+            ax.plot(trajs[i, :, 0], trajs[i, :, 1], color=color, alpha=0.14, linewidth=1.0)
+        ax.plot(trajs[0, :, 0], trajs[0, :, 1], "-o", color=color, linewidth=2.0, markersize=2.2, label="sample 0")
+        ax.set_title(title)
+        ax.set_xlabel("x")
+        ax.grid(alpha=0.2, linestyle="--")
+        ax.legend(loc="best")
+    axes[0].set_ylabel("y")
+    fig.suptitle("Trajectory Comparison", fontsize=14)
     plt.tight_layout()
     plt.savefig(out_path, dpi=150)
-    plt.close()
+    # plt.close()
+    plt.show()
 
 
 def main() -> None:
+    warnings.filterwarnings(
+        "ignore",
+        message="CUDA initialization: Unexpected error from cudaGetDeviceCount",
+    )
+
     parser = argparse.ArgumentParser(description="Minimal DDPM vs Flow Matching trajectory prediction")
     parser.add_argument("--num-trajectories", type=int, default=800)
     parser.add_argument("--horizon", type=int, default=25)
     parser.add_argument("--train-ratio", type=float, default=0.8)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--device", type=str, default="cpu", help="Training device: cpu / cuda / auto")
 
     parser.add_argument("--batch-size", type=int, default=256)
 
@@ -60,7 +89,7 @@ def main() -> None:
     parser.add_argument("--flow-solver-steps", type=int, default=24)
     parser.add_argument("--flow-sample-count", type=int, default=4)
 
-    parser.add_argument("--plot", action="store_true", help="Save one trajectory comparison figure")
+    parser.add_argument("--plot", action="store_true", help="Save trajectory comparison figure")
     parser.add_argument("--plot-path", type=Path, default=Path("comparison.png"))
 
     args = parser.parse_args()
@@ -76,12 +105,14 @@ def main() -> None:
         train_steps=args.ddpm_steps,
         batch_size=args.batch_size,
         diffusion_steps=args.ddpm_diffusion_steps,
+        device=args.device,
     )
     fm_cfg = FlowMatchConfig(
         train_steps=args.flow_steps,
         batch_size=args.batch_size,
         solver_steps=args.flow_solver_steps,
         sample_count=args.flow_sample_count,
+        device=args.device,
     )
 
     start = time.perf_counter()
@@ -120,7 +151,7 @@ def main() -> None:
     print_table(rows)
 
     if args.plot:
-        maybe_plot(args.plot_path, dataset.test[0], ddpm_pred[0], fm_pred[0])
+        maybe_plot(args.plot_path, dataset.test, ddpm_pred, fm_pred)
         print(f"\nSaved plot: {args.plot_path}")
 
 
