@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from pathlib import Path
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 import numpy as np
 
 from common import trajectory_steps
@@ -67,6 +67,53 @@ class DDPMTrajectoryPredictor:
         self.beta = torch.cat([torch.zeros(1, dtype=torch.float32, device=self.device), betas], dim=0)
         self.alpha = 1.0 - self.beta
         self.alpha_bar = torch.cumprod(self.alpha, dim=0)
+
+    def checkpoint_payload(self) -> dict[str, object]:
+        state_dict = {
+            name: tensor.detach().cpu()
+            for name, tensor in self.model.state_dict().items()
+        }
+        return {
+            "config": asdict(self.config),
+            "state_dict": state_dict,
+            "curr_mean": self.curr_mean,
+            "curr_std": self.curr_std,
+            "prev_mean": self.prev_mean,
+            "prev_std": self.prev_std,
+            "delta_mean": self.delta_mean,
+            "delta_std": self.delta_std,
+            "max_step_norm": self.max_step_norm,
+        }
+
+    def save_checkpoint(self, path: str | Path) -> Path:
+        ckpt_path = Path(path)
+        ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(self.checkpoint_payload(), ckpt_path)
+        return ckpt_path
+
+    @classmethod
+    def load_checkpoint(
+        cls,
+        path: str | Path,
+        *,
+        device: str | None = None,
+    ) -> DDPMTrajectoryPredictor:
+        checkpoint = torch.load(Path(path), map_location="cpu", weights_only=False)
+        config_dict = dict(checkpoint["config"])
+        if device is not None:
+            config_dict["device"] = device
+
+        model = cls(seed=0, config=DDPMConfig(**config_dict))
+        model.model.load_state_dict(checkpoint["state_dict"])
+        model.curr_mean = np.asarray(checkpoint["curr_mean"], dtype=np.float32)
+        model.curr_std = np.asarray(checkpoint["curr_std"], dtype=np.float32)
+        model.prev_mean = np.asarray(checkpoint["prev_mean"], dtype=np.float32)
+        model.prev_std = np.asarray(checkpoint["prev_std"], dtype=np.float32)
+        model.delta_mean = np.asarray(checkpoint["delta_mean"], dtype=np.float32)
+        model.delta_std = np.asarray(checkpoint["delta_std"], dtype=np.float32)
+        model.max_step_norm = float(checkpoint["max_step_norm"])
+        model.model.eval()
+        return model
 
     @staticmethod
     def _resolve_device(device: str) -> torch.device:
