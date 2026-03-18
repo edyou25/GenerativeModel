@@ -68,31 +68,51 @@ def build_dataset(
     return TrajectoryDataset(train=all_data[:split], test=all_data[split:])
 
 
-def trajectory_steps(trajs: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def trajectory_steps(
+    trajs: np.ndarray,
+    pred_steps: int = 1,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
     Convert [N, H, 2] trajectories to one-step samples.
 
+    Args:
+      pred_steps: number of future displacement steps to predict.
+
     Returns:
-      curr_pos: [N*(H-1), 2]
-      prev_delta: [N*(H-1), 2]
-      step_norm: [N*(H-1), 1]
-      next_delta: [N*(H-1), 2]
+      curr_pos: [N*(H-pred_steps), 2]
+      prev_delta: [N*(H-pred_steps), 2]
+      step_norm: [N*(H-pred_steps), 1]
+      future_step_delta_seq: [N*(H-pred_steps), pred_steps*2]
     """
     n, h, _ = trajs.shape
-    curr = trajs[:, :-1, :]
-    nxt = trajs[:, 1:, :]
-    next_delta = nxt - curr
+    if pred_steps < 1:
+        raise ValueError(f"pred_steps must be >= 1, got {pred_steps}")
+    if pred_steps >= h:
+        raise ValueError(f"pred_steps must be < horizon ({h}), got {pred_steps}")
 
-    prev_delta = np.zeros_like(next_delta)
-    prev_delta[:, 1:, :] = next_delta[:, :-1, :]
+    valid_len = h - pred_steps
+    curr = trajs[:, :valid_len, :]
 
-    step = np.tile(np.arange(h - 1, dtype=np.float64), n)
-    step = (step / max(h - 2, 1)).reshape(-1, 1)
+    one_step_delta = trajs[:, 1:, :] - trajs[:, :-1, :]
+    prev_delta = np.zeros((n, valid_len, 2), dtype=np.float64)
+    if valid_len > 1:
+        prev_delta[:, 1:, :] = one_step_delta[:, : valid_len - 1, :]
+
+    # Predict per-step displacement sequence:
+    # [x_{t+1}-x_t, x_{t+2}-x_{t+1}, ..., x_{t+K}-x_{t+K-1}]
+    future_delta = np.zeros((n, valid_len, pred_steps, 2), dtype=np.float64)
+    for k in range(pred_steps):
+        future_delta[:, :, k, :] = (
+            trajs[:, k + 1 : k + 1 + valid_len, :] - trajs[:, k : k + valid_len, :]
+        )
+
+    step = np.tile(np.arange(valid_len, dtype=np.float64), n)
+    step = (step / max(valid_len - 1, 1)).reshape(-1, 1)
     return (
         curr.reshape(-1, 2),
         prev_delta.reshape(-1, 2),
         step,
-        next_delta.reshape(-1, 2),
+        future_delta.reshape(-1, pred_steps * 2),
     )
 
 

@@ -58,12 +58,12 @@ style: |
 ---
 
 # DDPM vs Flow Matching
-## Minimal 5-Minute Overview
+## Group Meeting
 
 - Core question: how do we generate high-quality samples from noise?
 - Goal: understand two mainstream paradigms and their trade-offs
 
-<div class="small">Best for: quick intro talks and group meetings</div>
+<div class="small">Mon Mar 9 2026</div>
 
 ---
 
@@ -141,12 +141,11 @@ style: |
 
 ---
 
-## 5-Minute Takeaway
+## Control Barrier Fuctions IROS 2026
 
-- If you want a safe baseline: start with <span class="tag-ddpm">DDPM</span>
-- If you want speed + scalability: focus on <span class="tag-flow">Flow Matching</span>
-- Practical route:
-  - reproduce a strong DDPM baseline first
-  - then migrate to flow / rectified flow for acceleration
+<iframe width="560" height="315" src="https://www.youtube.com/embed/57qgoe7YJao?si=F84j_EVyQcMLn2EM&amp;start=86" title="YouTube video player" frameborder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe>
 
-<div class="small">In one line: DDPM is steadier, Flow Matching is faster.</div>
+## Neural Control Barrier Fuctions IROS 2024
+
+<iframe width="560" height="315" src="https://www.youtube.com/embed/1id0C6jiFEg?si=E6J2zrW_LNVt4JUI&amp;start=9" title="YouTube video player" frameborder="0" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe>
+

@@ -14,10 +14,14 @@ from common import trajectory_steps
 class FlowMatchConfig:
     train_steps: int = 5000
     batch_size: int = 256
+    pred_steps: int = 10
     lr: float = 1e-3
     solver_steps: int = 24
-    sample_count: int = 8
+    sample_count: int = 1
     hidden_dim: int = 128
+    loss_decay: float = 0.85
+    clip_scale: float = 1.2
+    sample_from_zero: bool = True
     device: str = "cpu"
 
 
@@ -28,14 +32,16 @@ class FlowMatchTrajectoryPredictor:
         self.config = config or FlowMatchConfig()
         self.rng = np.random.default_rng(seed)
         torch.manual_seed(seed)
+        self.out_dim = 2 * self.config.pred_steps
+        self.in_dim = self.out_dim + 6
 
         self.device = self._resolve_device(self.config.device)
         self.model = nn.Sequential(
-            nn.Linear(8, self.config.hidden_dim),
+            nn.Linear(self.in_dim, self.config.hidden_dim),
             nn.SiLU(),
             nn.Linear(self.config.hidden_dim, self.config.hidden_dim),
             nn.SiLU(),
-            nn.Linear(self.config.hidden_dim, 2),
+            nn.Linear(self.config.hidden_dim, self.out_dim),
         ).to(self.device)
         self.opt = torch.optim.Adam(self.model.parameters(), lr=self.config.lr)
 
@@ -43,8 +49,16 @@ class FlowMatchTrajectoryPredictor:
         self.curr_std = np.ones((1, 2), dtype=np.float32)
         self.prev_mean = np.zeros((1, 2), dtype=np.float32)
         self.prev_std = np.ones((1, 2), dtype=np.float32)
-        self.delta_mean = np.zeros((1, 2), dtype=np.float32)
-        self.delta_std = np.ones((1, 2), dtype=np.float32)
+        self.delta_mean = np.zeros((1, self.out_dim), dtype=np.float32)
+        self.delta_std = np.ones((1, self.out_dim), dtype=np.float32)
+        self.max_step_norm = 10.0
+
+        weights = np.array(
+            [self.config.loss_decay ** i for i in range(self.config.pred_steps)],
+            dtype=np.float32,
+        )
+        weights = weights / np.sum(weights)
+        self.loss_weights = torch.from_numpy(np.repeat(weights, 2)).to(self.device).view(1, -1)
 
     @staticmethod
     def _resolve_device(device: str) -> torch.device:
@@ -86,7 +100,7 @@ class FlowMatchTrajectoryPredictor:
         return self.model(feat)
 
     def fit(self, train_trajs: np.ndarray) -> dict[str, float]:
-        curr, prev_delta, step, next_delta = trajectory_steps(train_trajs)
+        curr, prev_delta, step, next_delta = trajectory_steps(train_trajs, pred_steps=self.config.pred_steps)
 
         self.curr_mean = curr.mean(axis=0, keepdims=True).astype(np.float32)
         self.curr_std = self._safe_std(curr)
@@ -94,6 +108,8 @@ class FlowMatchTrajectoryPredictor:
         self.prev_std = self._safe_std(prev_delta)
         self.delta_mean = next_delta.mean(axis=0, keepdims=True).astype(np.float32)
         self.delta_std = self._safe_std(next_delta)
+        step1_norm = np.linalg.norm(next_delta[:, :2], axis=1)
+        self.max_step_norm = float(np.percentile(step1_norm, 99.5) * self.config.clip_scale + 1e-6)
 
         curr_n = torch.from_numpy(self._norm(curr, self.curr_mean, self.curr_std)).to(self.device)
         prev_n = torch.from_numpy(self._norm(prev_delta, self.prev_mean, self.prev_std)).to(self.device)
@@ -117,7 +133,7 @@ class FlowMatchTrajectoryPredictor:
             target_v = x1 - x0
 
             pred_v = self._predict_v(x_t, t, curr_b, prev_b, step_b)
-            loss = F.mse_loss(pred_v, target_v)
+            loss = torch.mean((pred_v - target_v) ** 2 * self.loss_weights)
 
             self.opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -139,7 +155,10 @@ class FlowMatchTrajectoryPredictor:
 
             samples: list[np.ndarray] = []
             for _ in range(self.config.sample_count):
-                x = torch.randn((1, 2), dtype=torch.float32, device=self.device)
+                if self.config.sample_from_zero:
+                    x = torch.zeros((1, self.out_dim), dtype=torch.float32, device=self.device)
+                else:
+                    x = torch.randn((1, self.out_dim), dtype=torch.float32, device=self.device)
                 for i in range(self.config.solver_steps):
                     t = torch.tensor([[i / self.config.solver_steps]], dtype=torch.float32, device=self.device)
                     v = self._predict_v(x, t, curr_t, prev_t, step_t)
@@ -148,11 +167,16 @@ class FlowMatchTrajectoryPredictor:
 
             delta_n = np.mean(np.stack(samples, axis=0), axis=0, keepdims=True).astype(np.float32)
             delta = self._denorm(delta_n, self.delta_mean, self.delta_std)
-            return delta[0]
+            delta_seq = delta.reshape(1, self.config.pred_steps, 2)
+            step_delta = delta_seq[0, 0]
+            norm = float(np.linalg.norm(step_delta))
+            if norm > self.max_step_norm:
+                step_delta = step_delta * (self.max_step_norm / (norm + 1e-8))
+            return step_delta
 
     def rollout(self, trajectories: np.ndarray) -> np.ndarray:
         n, horizon, _ = trajectories.shape
-        step_den = max(horizon - 2, 1)
+        step_den = max(horizon - self.config.pred_steps - 1, 1)
 
         pred = np.zeros_like(trajectories)
         pred[:, 0, :] = trajectories[:, 0, :]
@@ -160,7 +184,7 @@ class FlowMatchTrajectoryPredictor:
         for i in range(n):
             prev_delta = np.zeros(2, dtype=np.float32)
             for s in range(horizon - 1):
-                step = s / step_den
+                step = min(s / step_den, 1.0)
                 delta = self.sample_delta(pred[i, s, :], prev_delta, step)
                 pred[i, s + 1, :] = pred[i, s, :] + delta
                 prev_delta = delta

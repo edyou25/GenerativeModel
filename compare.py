@@ -30,7 +30,7 @@ def maybe_plot(
     fm_pred: np.ndarray,
 ) -> None:
     import matplotlib.pyplot as plt
-    print(f"Plotting trajectories to {gt.ndim }...")
+
     if gt.ndim == 2:
         plt.figure(figsize=(6, 5))
         plt.plot(gt[:, 0], gt[:, 1], "-o", markersize=3, label="Ground Truth")
@@ -63,8 +63,7 @@ def maybe_plot(
     fig.suptitle("Trajectory Comparison", fontsize=14)
     plt.tight_layout()
     plt.savefig(out_path, dpi=150)
-    # plt.close()
-    plt.show()
+    plt.close()
 
 
 def main() -> None:
@@ -76,23 +75,29 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Minimal DDPM vs Flow Matching trajectory prediction")
     parser.add_argument("--num-trajectories", type=int, default=800)
     parser.add_argument("--horizon", type=int, default=25)
+    parser.add_argument("--pred-steps", type=int, default=10, help="Train with future K-step displacement target")
     parser.add_argument("--train-ratio", type=float, default=0.8)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default="cpu", help="Training device: cpu / cuda / auto")
 
+    parser.add_argument("--train-steps", type=int, default=3000, help="Shared train steps for DDPM and FlowMatch")
+    parser.add_argument("--lr", type=float, default=8e-4, help="Shared learning rate for DDPM and FlowMatch")
+    parser.add_argument("--hidden-dim", type=int, default=192, help="Shared hidden size for DDPM and FlowMatch")
     parser.add_argument("--batch-size", type=int, default=256)
 
-    parser.add_argument("--ddpm-steps", type=int, default=5000)
-    parser.add_argument("--ddpm-diffusion-steps", type=int, default=32)
+    parser.add_argument("--ddpm-steps", type=int, default=None, help="Optional DDPM-specific train step override")
+    parser.add_argument("--ddpm-diffusion-steps", type=int, default=24)
 
-    parser.add_argument("--flow-steps", type=int, default=5000)
-    parser.add_argument("--flow-solver-steps", type=int, default=24)
-    parser.add_argument("--flow-sample-count", type=int, default=4)
+    parser.add_argument("--flow-steps", type=int, default=None, help="Optional FlowMatch-specific train step override")
+    parser.add_argument("--flow-solver-steps", type=int, default=32)
+    parser.add_argument("--flow-sample-count", type=int, default=1)
 
     parser.add_argument("--plot", action="store_true", help="Save trajectory comparison figure")
     parser.add_argument("--plot-path", type=Path, default=Path("comparison.png"))
 
     args = parser.parse_args()
+    if args.pred_steps >= args.horizon:
+        raise ValueError(f"--pred-steps ({args.pred_steps}) must be smaller than --horizon ({args.horizon})")
 
     dataset = build_dataset(
         num_trajectories=args.num_trajectories,
@@ -101,15 +106,24 @@ def main() -> None:
         seed=args.seed,
     )
 
+    ddpm_train_steps = args.ddpm_steps if args.ddpm_steps is not None else args.train_steps
+    flow_train_steps = args.flow_steps if args.flow_steps is not None else args.train_steps
+
     ddpm_cfg = DDPMConfig(
-        train_steps=args.ddpm_steps,
+        train_steps=ddpm_train_steps,
         batch_size=args.batch_size,
         diffusion_steps=args.ddpm_diffusion_steps,
+        pred_steps=args.pred_steps,
+        lr=args.lr,
+        hidden_dim=args.hidden_dim,
         device=args.device,
     )
     fm_cfg = FlowMatchConfig(
-        train_steps=args.flow_steps,
+        train_steps=flow_train_steps,
         batch_size=args.batch_size,
+        pred_steps=args.pred_steps,
+        lr=args.lr,
+        hidden_dim=args.hidden_dim,
         solver_steps=args.flow_solver_steps,
         sample_count=args.flow_sample_count,
         device=args.device,
