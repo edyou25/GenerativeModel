@@ -6,6 +6,8 @@
 
 - 轨迹数据只生成一次，并缓存到磁盘
 - 后续直接加载同一份数据，不再每次重生成
+- 默认比较模式是 `teacher`：
+  每一步都用真实历史做下一步预测，优先追求较高的一步预测精度
 - 自动搜索共享训练超参数，直到 `DDPM` 和 `FlowMatch` 都达到目标误差，或达到最大尝试次数
 - 搜索历史、最佳训练配置和两个模型 ckpt 会落盘保存
 - 如果当前数据集和模型形状匹配，且已有成功的 ckpt，下次会直接加载 compare，不再重新训练
@@ -26,6 +28,20 @@ conda activate robodiff
 python compare.py
 ```
 
+查看当前已保存结果并直接加载 ckpt：
+
+```bash
+conda activate robodiff
+python compare.py --device cpu
+```
+
+强制重新训练并重新自动调节：
+
+```bash
+conda activate robodiff
+python compare.py --force-train --device cpu
+```
+
 常用参数：
 
 ```bash
@@ -34,6 +50,7 @@ python compare.py \
   --num-trajectories 800 \
   --horizon 25 \
   --max-trials 12 \
+  --rollout-mode teacher \
   --plot
 ```
 
@@ -62,6 +79,13 @@ conda activate robodiff
 python compare.py --force-train
 ```
 
+如果你想看真正 autoregressive 的开放式 rollout，而不是默认的一步预测：
+
+```bash
+conda activate robodiff
+python compare.py --rollout-mode open --force-train
+```
+
 ## 数据缓存
 
 - 默认缓存路径：`artifacts/datasets/trajectories_n<num>_h<horizon>_seed<seed>.npz`
@@ -81,3 +105,5 @@ python compare.py --force-train
 - `FDE`: 末点位移误差
 - `MSE`: 均方误差
 - `TrainLoss` / `TrainTime(s)`: 训练收敛和耗时参考
+- `Rollout mode: teacher`: 用真实历史做下一步预测，通常精度最高
+- `Rollout mode: open`: 完全 autoregressive rollout，误差会明显更大

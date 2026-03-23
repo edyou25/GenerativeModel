@@ -209,17 +209,23 @@ def build_dataset(
 def trajectory_steps(
     trajs: np.ndarray,
     pred_steps: int = 1,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    history_len: int = 6,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
     Convert [N, H, 2] trajectories to one-step samples.
 
     Args:
       pred_steps: number of future displacement steps to predict.
+      history_len: number of past positions/deltas to condition on.
 
     Returns:
       curr_pos: [N*(H-pred_steps), 2]
       prev_delta: [N*(H-pred_steps), 2]
       step_norm: [N*(H-pred_steps), 1]
+      history_pos_rel: [N*(H-pred_steps), history_len*2]
+      history_delta: [N*(H-pred_steps), history_len*2]
+      history_mask: [N*(H-pred_steps), history_len]
+      base_future_delta_seq: [N*(H-pred_steps), pred_steps*2]
       future_step_delta_seq: [N*(H-pred_steps), pred_steps*2]
     """
     n, h, _ = trajs.shape
@@ -227,6 +233,8 @@ def trajectory_steps(
         raise ValueError(f"pred_steps must be >= 1, got {pred_steps}")
     if pred_steps >= h:
         raise ValueError(f"pred_steps must be < horizon ({h}), got {pred_steps}")
+    if history_len < 1:
+        raise ValueError(f"history_len must be >= 1, got {history_len}")
 
     valid_len = h - pred_steps
     curr = trajs[:, :valid_len, :]
@@ -239,10 +247,42 @@ def trajectory_steps(
     # Predict per-step displacement sequence:
     # [x_{t+1}-x_t, x_{t+2}-x_{t+1}, ..., x_{t+K}-x_{t+K-1}]
     future_delta = np.zeros((n, valid_len, pred_steps, 2), dtype=np.float64)
+    base_future_delta = np.zeros((n, valid_len, pred_steps, 2), dtype=np.float64)
     for k in range(pred_steps):
         future_delta[:, :, k, :] = (
             trajs[:, k + 1 : k + 1 + valid_len, :] - trajs[:, k : k + valid_len, :]
         )
+
+    for t_idx in range(valid_len):
+        if t_idx == 0:
+            prev = np.zeros((n, 2), dtype=np.float64)
+            accel = np.zeros((n, 2), dtype=np.float64)
+        elif t_idx == 1:
+            prev = one_step_delta[:, t_idx - 1, :]
+            accel = np.zeros((n, 2), dtype=np.float64)
+        else:
+            prev = one_step_delta[:, t_idx - 1, :]
+            prev_prev = one_step_delta[:, t_idx - 2, :]
+            accel = prev - prev_prev
+
+        for k in range(pred_steps):
+            base_future_delta[:, t_idx, k, :] = prev + (k + 1) * accel
+
+    history_pos = np.zeros((n, valid_len, history_len, 2), dtype=np.float64)
+    history_delta = np.zeros((n, valid_len, history_len, 2), dtype=np.float64)
+    history_mask = np.zeros((n, valid_len, history_len), dtype=np.float64)
+    for t_idx in range(valid_len):
+        start = max(0, t_idx - history_len + 1)
+        history = trajs[:, start : t_idx + 1, :]
+        hist_len = history.shape[1]
+        pad = history_len - hist_len
+
+        history_pos[:, t_idx, pad:, :] = history - curr[:, t_idx : t_idx + 1, :]
+        history_mask[:, t_idx, pad:] = 1.0
+
+        for hist_offset, src_idx in enumerate(range(start, t_idx + 1)):
+            if src_idx > 0:
+                history_delta[:, t_idx, pad + hist_offset, :] = one_step_delta[:, src_idx - 1, :]
 
     step = np.tile(np.arange(valid_len, dtype=np.float64), n)
     step = (step / max(valid_len - 1, 1)).reshape(-1, 1)
@@ -250,8 +290,72 @@ def trajectory_steps(
         curr.reshape(-1, 2),
         prev_delta.reshape(-1, 2),
         step,
+        history_pos.reshape(-1, history_len * 2),
+        history_delta.reshape(-1, history_len * 2),
+        history_mask.reshape(-1, history_len),
+        base_future_delta.reshape(-1, pred_steps * 2),
         future_delta.reshape(-1, pred_steps * 2),
     )
+
+
+def history_features_from_prefix(
+    prefix: np.ndarray,
+    history_len: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Build history conditioning features from a trajectory prefix ending at the current position.
+    """
+    if history_len < 1:
+        raise ValueError(f"history_len must be >= 1, got {history_len}")
+    if prefix.ndim != 2 or prefix.shape[1] != 2:
+        raise ValueError(f"prefix must have shape [T, 2], got {prefix.shape}")
+
+    history_pos = np.zeros((history_len, 2), dtype=np.float32)
+    history_delta = np.zeros((history_len, 2), dtype=np.float32)
+    history_mask = np.zeros((history_len,), dtype=np.float32)
+
+    start = max(0, prefix.shape[0] - history_len)
+    history = prefix[start:]
+    curr = prefix[-1]
+    pad = history_len - history.shape[0]
+
+    for hist_offset in range(history.shape[0]):
+        slot = pad + hist_offset
+        src_idx = start + hist_offset
+        history_pos[slot] = history[hist_offset] - curr
+        history_mask[slot] = 1.0
+        if src_idx > 0:
+            history_delta[slot] = prefix[src_idx] - prefix[src_idx - 1]
+
+    return (
+        history_pos.reshape(1, -1),
+        history_delta.reshape(1, -1),
+        history_mask.reshape(1, -1),
+    )
+
+
+def constant_acceleration_future_deltas(
+    prefix: np.ndarray,
+    pred_steps: int,
+) -> np.ndarray:
+    if pred_steps < 1:
+        raise ValueError(f"pred_steps must be >= 1, got {pred_steps}")
+    if prefix.ndim != 2 or prefix.shape[1] != 2:
+        raise ValueError(f"prefix must have shape [T, 2], got {prefix.shape}")
+
+    if prefix.shape[0] < 2:
+        prev = np.zeros(2, dtype=np.float32)
+        accel = np.zeros(2, dtype=np.float32)
+    elif prefix.shape[0] < 3:
+        prev = (prefix[-1] - prefix[-2]).astype(np.float32)
+        accel = np.zeros(2, dtype=np.float32)
+    else:
+        prev = (prefix[-1] - prefix[-2]).astype(np.float32)
+        prev_prev = (prefix[-2] - prefix[-3]).astype(np.float32)
+        accel = prev - prev_prev
+
+    future = np.stack([prev + (k + 1) * accel for k in range(pred_steps)], axis=0)
+    return future.astype(np.float32)
 
 
 def ade(pred: np.ndarray, gt: np.ndarray) -> float:

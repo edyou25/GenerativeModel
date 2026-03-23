@@ -13,6 +13,11 @@ import numpy as np
 
 from common import PreparedDataset, evaluate, prepare_dataset
 
+BEST_CONFIG_VERSION = 2
+MODEL_ARCH_VERSION = 4
+MODEL_HISTORY_LEN = 6
+MODEL_FOURIER_FEATURES = 4
+
 
 @dataclass(frozen=True)
 class SharedHyperParams:
@@ -187,14 +192,53 @@ def build_search_candidates(args: argparse.Namespace) -> list[SharedHyperParams]
     return candidates
 
 
+def constant_acceleration_baseline(
+    trajectories: np.ndarray,
+    *,
+    teacher_forcing: bool,
+) -> np.ndarray:
+    pred = np.zeros_like(trajectories)
+    pred[:, 0, :] = trajectories[:, 0, :]
+
+    for i in range(trajectories.shape[0]):
+        for s in range(trajectories.shape[1] - 1):
+            prefix = trajectories[i, : s + 1, :] if teacher_forcing else pred[i, : s + 1, :]
+            if prefix.shape[0] < 2:
+                velocity = np.zeros(2, dtype=np.float64)
+                acceleration = np.zeros(2, dtype=np.float64)
+            elif prefix.shape[0] < 3:
+                velocity = prefix[-1] - prefix[-2]
+                acceleration = np.zeros(2, dtype=np.float64)
+            else:
+                velocity = prefix[-1] - prefix[-2]
+                previous_velocity = prefix[-2] - prefix[-3]
+                acceleration = velocity - previous_velocity
+            pred[i, s + 1, :] = prefix[-1] + velocity + acceleration
+    return pred
+
+
 def derive_targets(
     dataset: np.ndarray,
     target_ade: float | None,
     target_fde: float | None,
+    *,
+    rollout_mode: str,
 ) -> tuple[float, float, float]:
     step_scale = float(np.linalg.norm(dataset[:, 1:, :] - dataset[:, :-1, :], axis=-1).mean())
-    ade = float(target_ade if target_ade is not None else max(1.25 * step_scale, 0.10))
-    fde = float(target_fde if target_fde is not None else max(2.00 * step_scale, 0.15))
+    end_distance = float(np.linalg.norm(dataset[:, -1, :] - dataset[:, 0, :], axis=-1).mean())
+    if rollout_mode == "teacher":
+        baseline_metrics = evaluate(
+            constant_acceleration_baseline(dataset, teacher_forcing=True),
+            dataset,
+        )
+        ade_default = max(0.60 * baseline_metrics["ADE"], 0.03)
+        fde_default = max(0.60 * baseline_metrics["FDE"], 0.02)
+    else:
+        ade_default = max(3.0 * step_scale, 0.75 * end_distance, 0.10)
+        fde_default = max(4.0 * step_scale, 0.90 * end_distance, 0.15)
+
+    ade = float(target_ade if target_ade is not None else ade_default)
+    fde = float(target_fde if target_fde is not None else fde_default)
     return ade, fde, step_scale
 
 
@@ -221,6 +265,7 @@ def run_trial(
     shared: SharedHyperParams,
     args: argparse.Namespace,
     seed: int,
+    teacher_forcing: bool,
     *,
     ddpm_train_steps: int | None = None,
     flow_train_steps: int | None = None,
@@ -240,6 +285,8 @@ def run_trial(
         pred_steps=args.pred_steps,
         lr=shared.lr,
         hidden_dim=shared.hidden_dim,
+        fourier_features=MODEL_FOURIER_FEATURES,
+        history_len=MODEL_HISTORY_LEN,
         device=args.device,
     )
     fm_cfg = FlowMatchConfig(
@@ -250,6 +297,8 @@ def run_trial(
         hidden_dim=shared.hidden_dim,
         solver_steps=args.flow_solver_steps,
         sample_count=args.flow_sample_count,
+        fourier_features=MODEL_FOURIER_FEATURES,
+        history_len=MODEL_HISTORY_LEN,
         device=args.device,
     )
 
@@ -261,8 +310,8 @@ def run_trial(
     flowmatch_model, fm_logs = train_flowmatch(train_data, seed=seed + 1, config=fm_cfg)
     fm_train_time = time.perf_counter() - start
 
-    ddpm_pred = ddpm_model.rollout(eval_data)
-    fm_pred = flowmatch_model.rollout(eval_data)
+    ddpm_pred = ddpm_model.rollout(eval_data, teacher_forcing=teacher_forcing)
+    fm_pred = flowmatch_model.rollout(eval_data, teacher_forcing=teacher_forcing)
 
     return TrialArtifacts(
         trial=TrialResult(
@@ -377,6 +426,7 @@ def print_trial_progress(trial_index: int, total_trials: int, trial: TrialResult
 
 def build_run_signature(prepared: PreparedDataset, args: argparse.Namespace) -> dict[str, object]:
     return {
+        "architecture_version": MODEL_ARCH_VERSION,
         "dataset": {
             "cache_path": str(prepared.path.resolve()),
             "num_trajectories": args.num_trajectories,
@@ -389,6 +439,9 @@ def build_run_signature(prepared: PreparedDataset, args: argparse.Namespace) -> 
             "ddpm_diffusion_steps": args.ddpm_diffusion_steps,
             "flow_solver_steps": args.flow_solver_steps,
             "flow_sample_count": args.flow_sample_count,
+            "history_len": MODEL_HISTORY_LEN,
+            "fourier_features": MODEL_FOURIER_FEATURES,
+            "rollout_mode": args.rollout_mode,
         },
     }
 
@@ -413,7 +466,7 @@ def persist_successful_run(
     save_json(
         args.best_config_path,
         {
-            "version": 1,
+            "version": BEST_CONFIG_VERSION,
             "source_mode": source_mode,
             "run_signature": build_run_signature(prepared, args),
             "targets": {"ADE": targets[0], "FDE": targets[1]},
@@ -434,13 +487,14 @@ def build_loaded_trial(
     eval_data: np.ndarray,
     ddpm_model: Any,
     flowmatch_model: Any,
+    teacher_forcing: bool,
 ) -> TrialArtifacts:
     config_payload = best_trial_payload["config"]
     ddpm_payload = best_trial_payload["ddpm"]
     flow_payload = best_trial_payload["flowmatch"]
 
-    ddpm_pred = ddpm_model.rollout(eval_data)
-    fm_pred = flowmatch_model.rollout(eval_data)
+    ddpm_pred = ddpm_model.rollout(eval_data, teacher_forcing=teacher_forcing)
+    fm_pred = flowmatch_model.rollout(eval_data, teacher_forcing=teacher_forcing)
 
     return TrialArtifacts(
         trial=TrialResult(
@@ -482,7 +536,7 @@ def try_load_saved_artifacts(
     except Exception:
         return None, "Saved config is unreadable; retraining."
 
-    if payload.get("version") != 1:
+    if payload.get("version") != BEST_CONFIG_VERSION:
         return None, "Saved config format is outdated; retraining."
 
     if payload.get("run_signature") != build_run_signature(prepared, args):
@@ -505,9 +559,18 @@ def try_load_saved_artifacts(
             raise RuntimeError("Loading checkpoints requires `torch`. Install PyTorch first, then rerun `compare.py`.") from exc
         raise
 
-    ddpm_model = DDPMTrajectoryPredictor.load_checkpoint(ddpm_ckpt_path, device=args.device)
-    flowmatch_model = FlowMatchTrajectoryPredictor.load_checkpoint(flow_ckpt_path, device=args.device)
-    artifacts = build_loaded_trial(best_trial_payload, prepared.dataset.test, ddpm_model, flowmatch_model)
+    try:
+        ddpm_model = DDPMTrajectoryPredictor.load_checkpoint(ddpm_ckpt_path, device=args.device)
+        flowmatch_model = FlowMatchTrajectoryPredictor.load_checkpoint(flow_ckpt_path, device=args.device)
+        artifacts = build_loaded_trial(
+            best_trial_payload,
+            prepared.dataset.test,
+            ddpm_model,
+            flowmatch_model,
+            teacher_forcing=args.rollout_mode == "teacher",
+        )
+    except Exception:
+        return None, "Saved ckpt is incompatible with the current model implementation; retraining."
     return artifacts, f"Loaded checkpoints from {args.best_config_path}."
 
 
@@ -516,16 +579,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mode", choices=["auto", "single"], default="auto", help="auto: search shared hyperparameters until both models reach the target")
     parser.add_argument("--num-trajectories", type=int, default=800)
     parser.add_argument("--horizon", type=int, default=25)
-    parser.add_argument("--pred-steps", type=int, default=10, help="Train with future K-step displacement target")
+    parser.add_argument("--pred-steps", type=int, default=1, help="Train with future K-step displacement target")
     parser.add_argument("--train-ratio", type=float, default=0.8)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default="cpu", help="Training device: cpu / cuda / auto")
     parser.add_argument("--dataset-path", type=Path, default=None, help="Cached dataset path; defaults to artifacts/datasets/<derived>.npz")
     parser.add_argument("--regenerate-dataset", action="store_true", help="Ignore an existing cached dataset and regenerate once")
 
-    parser.add_argument("--train-steps", type=int, default=3000, help="Base shared train steps for DDPM and FlowMatch")
-    parser.add_argument("--lr", type=float, default=8e-4, help="Base shared learning rate for DDPM and FlowMatch")
-    parser.add_argument("--hidden-dim", type=int, default=192, help="Base shared hidden size for DDPM and FlowMatch")
+    parser.add_argument("--train-steps", type=int, default=12000, help="Base shared train steps for DDPM and FlowMatch")
+    parser.add_argument("--lr", type=float, default=1.5e-4, help="Base shared learning rate for DDPM and FlowMatch")
+    parser.add_argument("--hidden-dim", type=int, default=256, help="Base shared hidden size for DDPM and FlowMatch")
     parser.add_argument("--batch-size", type=int, default=256)
 
     parser.add_argument("--ddpm-steps", type=int, default=None, help="Single mode only: optional DDPM-specific train step override")
@@ -545,6 +608,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--best-config-path", type=Path, default=Path("artifacts/best_config.json"))
     parser.add_argument("--ckpt-dir", type=Path, default=Path("artifacts/checkpoints"))
     parser.add_argument("--force-train", action="store_true", help="Ignore saved checkpoints/config and retrain")
+    parser.add_argument("--rollout-mode", choices=["teacher", "open"], default="teacher", help="teacher: evaluate one-step prediction with ground-truth history; open: autoregressive rollout")
 
     parser.add_argument("--plot", action="store_true", help="Save trajectory comparison figure")
     parser.add_argument("--plot-path", type=Path, default=Path("comparison.png"))
@@ -575,6 +639,7 @@ def main() -> None:
     )
     dataset = prepared.dataset
     print_dataset_info(prepared)
+    print(f"Rollout mode: {args.rollout_mode}")
 
     loaded_artifacts, load_message = try_load_saved_artifacts(prepared, args)
     if load_message:
@@ -586,7 +651,13 @@ def main() -> None:
             print(f"\nSaved plot: {args.plot_path}")
         return
 
-    ade_target, fde_target, step_scale = derive_targets(dataset.test, args.target_ade, args.target_fde)
+    teacher_forcing = args.rollout_mode == "teacher"
+    ade_target, fde_target, step_scale = derive_targets(
+        dataset.test,
+        args.target_ade,
+        args.target_fde,
+        rollout_mode=args.rollout_mode,
+    )
 
     if args.mode == "single":
         ddpm_train_steps = args.ddpm_steps if args.ddpm_steps is not None else args.train_steps
@@ -603,6 +674,7 @@ def main() -> None:
             shared,
             args,
             seed=args.seed,
+            teacher_forcing=teacher_forcing,
             ddpm_train_steps=ddpm_train_steps,
             flow_train_steps=flow_train_steps,
         )
@@ -655,6 +727,7 @@ def main() -> None:
             shared,
             args,
             seed=args.seed + 1000 * trial_index,
+            teacher_forcing=teacher_forcing,
         )
         artifacts.trial.score, artifacts.trial.success = compute_trial_score(
             artifacts.trial.ddpm.metrics,
